@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+
 import { expect, test } from "@playwright/test";
 
 test.describe("16px editor", () => {
@@ -75,6 +77,11 @@ test.describe("16px editor", () => {
       await expect(
         page.getByRole("button", { name: "Pick tool" }),
       ).toHaveAttribute("aria-pressed", "true");
+
+      await page.keyboard.press("h");
+      await expect(
+        page.getByRole("button", { name: "Pan tool" }),
+      ).toHaveAttribute("aria-pressed", "true");
     });
 
     test("canvas size buttons reflect selected state", async ({ page }) => {
@@ -92,6 +99,47 @@ test.describe("16px editor", () => {
 
       await expect(page.getByRole("banner").getByText("64x64")).toBeVisible();
     });
+
+    test("applies custom rectangular canvas dimensions", async ({ page }) => {
+      await page.goto("/");
+
+      await page.getByLabel("Custom width in pixels").fill("320");
+      await page.getByLabel("Custom height in pixels").fill("240");
+      await page.getByRole("button", { name: "Apply Custom Size" }).click();
+
+      await expect(page.getByRole("banner").getByText("320x240")).toBeVisible();
+      await expect(
+        page.getByLabel("Pixel art canvas - 320x240 grid"),
+      ).toBeVisible();
+    });
+
+    test("supports a 1024 by 1024 canvas", async ({ page }) => {
+      await page.goto("/");
+
+      await page.getByRole("button", { name: "1024 by 1024 pixels" }).click();
+
+      await expect(
+        page.getByRole("banner").getByText("1024x1024"),
+      ).toBeVisible();
+      await expect(
+        page.getByLabel("Pixel art canvas - 1024x1024 grid"),
+      ).toBeVisible();
+    });
+
+    test("rejects custom dimensions outside the supported range", async ({
+      page,
+    }) => {
+      await page.goto("/");
+
+      await page.getByLabel("Custom width in pixels").fill("1025");
+      await page.getByLabel("Custom height in pixels").fill("240");
+      await page.getByRole("button", { name: "Apply Custom Size" }).click();
+
+      await expect(page.getByRole("alert")).toHaveText(
+        "Use whole numbers from 1 to 1024.",
+      );
+      await expect(page.getByRole("banner").getByText("16x16")).toBeVisible();
+    });
   });
 
   test.describe("canvas drawing", () => {
@@ -101,47 +149,84 @@ test.describe("16px editor", () => {
       await page.goto("/");
 
       const canvas = page.getByLabel(/Pixel art canvas/i);
-      await canvas.click({ position: { x: 16, y: 16 } });
+      const box = await canvas.boundingBox();
+      if (!box) throw new Error("Canvas has no bounding box");
+      const clickPosition = { x: box.width / 2 + 5, y: box.height / 2 + 5 };
+      await canvas.click({ position: clickPosition });
 
-      const beforeUndo = await page.evaluate(() => {
-        const el = document.querySelector("canvas") as HTMLCanvasElement | null;
-        if (!el) return null;
-        const ctx = el.getContext("2d");
-        if (!ctx) return null;
-        const pixel = ctx.getImageData(16, 16, 1, 1).data;
-        return Array.from(pixel);
-      });
+      const sampleMaxRed = async () => {
+        return await canvas.evaluate((el) => {
+          const canvasEl = el as HTMLCanvasElement;
+          const ctx = canvasEl.getContext("2d");
+          if (!ctx) return 0;
+          const rect = canvasEl.getBoundingClientRect();
+          const scale = canvasEl.width / rect.width;
+          const centerX = Math.floor((rect.width / 2 + 5) * scale);
+          const centerY = Math.floor((rect.height / 2 + 5) * scale);
+          const radius = Math.ceil(10 * scale);
+          let maxRed = 0;
+          for (let y = centerY - radius; y <= centerY + radius; y++) {
+            for (let x = centerX - radius; x <= centerX + radius; x++) {
+              const pixel = ctx.getImageData(x, y, 1, 1).data;
+              maxRed = Math.max(maxRed, pixel[0]);
+            }
+          }
+          return maxRed;
+        });
+      };
 
-      expect(beforeUndo).not.toBeNull();
-      expect(beforeUndo![3]).toBeGreaterThan(0);
+      expect(await sampleMaxRed()).toBeGreaterThan(200);
 
       await page.keyboard.press("Meta+z");
-
-      const afterUndo = await page.evaluate(() => {
-        const el = document.querySelector("canvas") as HTMLCanvasElement | null;
-        if (!el) return null;
-        const ctx = el.getContext("2d");
-        if (!ctx) return null;
-        const pixel = ctx.getImageData(16, 16, 1, 1).data;
-        return Array.from(pixel);
-      });
-
-      expect(afterUndo).not.toBeNull();
-      expect(afterUndo![3]).toBeLessThanOrEqual(beforeUndo![3]);
+      expect(await sampleMaxRed()).toBeLessThan(200);
 
       await page.keyboard.press("Meta+Shift+z");
+      expect(await sampleMaxRed()).toBeGreaterThan(200);
+    });
 
-      const afterRedo = await page.evaluate(() => {
-        const el = document.querySelector("canvas") as HTMLCanvasElement | null;
-        if (!el) return null;
-        const ctx = el.getContext("2d");
-        if (!ctx) return null;
-        const pixel = ctx.getImageData(16, 16, 1, 1).data;
-        return Array.from(pixel);
+    test("fill tool colors the full contiguous canvas", async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.goto("/");
+
+      await page.getByRole("button", { name: "Fill tool" }).click();
+      const canvas = page.getByLabel(/Pixel art canvas/i);
+      const box = await canvas.boundingBox();
+      if (!box) throw new Error("Canvas has no bounding box");
+      await canvas.click({
+        position: { x: box.width / 2, y: box.height / 2 },
       });
 
-      expect(afterRedo).not.toBeNull();
-      expect(afterRedo![3]).toBeGreaterThanOrEqual(afterUndo![3]);
+      const zoomText = await page
+        .locator('[aria-label="Canvas zoom controls"] span')
+        .first()
+        .textContent();
+      const zoom = parseInt(zoomText ?? "100", 10) / 100;
+      const samples = await canvas.evaluate((el, scale) => {
+        const canvasEl = el as HTMLCanvasElement;
+        const ctx = canvasEl.getContext("2d");
+        if (!ctx) return [];
+        const rect = canvasEl.getBoundingClientRect();
+        const gridSize = 16;
+        const imageSize = gridSize * scale;
+        const offsetX = (rect.width - imageSize) / 2;
+        const offsetY = (rect.height - imageSize) / 2;
+        const pixelRatioX = canvasEl.width / rect.width;
+        const pixelRatioY = canvasEl.height / rect.height;
+        return [0, 8, 15].flatMap((gridY) =>
+          [0, 8, 15].map((gridX) => {
+            const x = Math.floor(
+              (offsetX + (gridX + 0.5) * scale) * pixelRatioX,
+            );
+            const y = Math.floor(
+              (offsetY + (gridY + 0.5) * scale) * pixelRatioY,
+            );
+            return ctx.getImageData(x, y, 1, 1).data[0];
+          }),
+        );
+      }, zoom);
+
+      expect(samples).toHaveLength(9);
+      for (const red of samples) expect(red).toBeGreaterThan(200);
     });
 
     test("canvas is focusable via keyboard", async ({ page }) => {
@@ -149,6 +234,72 @@ test.describe("16px editor", () => {
 
       const canvas = page.getByLabel(/Pixel art canvas/i);
       await expect(canvas).toHaveAttribute("tabindex", "0");
+    });
+
+    test("zoom controls support quick scales and fit mode", async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.goto("/");
+
+      const zoomLabel = page
+        .locator('[aria-label="Canvas zoom controls"] span')
+        .first();
+
+      await page
+        .getByRole("button", { name: "Show canvas at 1x zoom" })
+        .click();
+      await expect(zoomLabel).toHaveText("100%");
+
+      await page
+        .getByRole("button", { name: "Show canvas at 2x zoom" })
+        .click();
+      await expect(zoomLabel).toHaveText("200%");
+
+      await page
+        .getByRole("button", { name: "Show canvas at 4x zoom" })
+        .click();
+      await expect(zoomLabel).toHaveText("400%");
+
+      await page
+        .getByRole("button", { name: "Fit canvas to viewport" })
+        .click();
+      await expect(zoomLabel).not.toHaveText("400%");
+    });
+
+    test("pan tool moves the canvas viewport", async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.goto("/");
+
+      const canvas = page.getByLabel(/Pixel art canvas/i);
+      const readLeftEdge = async () => {
+        return await canvas.evaluate((el) => {
+          const canvasEl = el as HTMLCanvasElement;
+          const ctx = canvasEl.getContext("2d");
+          if (!ctx) return -1;
+          const y = Math.floor(canvasEl.height / 2);
+          for (let x = 0; x < canvasEl.width; x++) {
+            const pixel = ctx.getImageData(x, y, 1, 1).data;
+            if (pixel[0] > 20) return x;
+          }
+          return -1;
+        });
+      };
+
+      const before = await readLeftEdge();
+      await page.getByRole("button", { name: "Pan tool" }).click();
+      const box = await canvas.boundingBox();
+      if (!box) throw new Error("Canvas has no bounding box");
+      const centerX = box.x + box.width / 2;
+      const centerY = box.y + box.height / 2;
+      await page.mouse.move(centerX, centerY);
+      await page.mouse.down();
+      await page.mouse.move(centerX + 100, centerY, { steps: 5 });
+      await page.mouse.up();
+
+      const after = await readLeftEdge();
+      expect(before).toBeGreaterThanOrEqual(0);
+      expect(after).toBeGreaterThan(before + 40);
     });
   });
 
@@ -195,6 +346,28 @@ test.describe("16px editor", () => {
 
       await page.getByRole("button", { name: "svg" }).click();
       await expect(page.getByLabel(/Export scale/i)).not.toBeVisible();
+    });
+
+    test("exports rectangular canvases at the reconstructed scale", async ({
+      page,
+    }) => {
+      await page.goto("/");
+
+      await page.getByLabel("Custom width in pixels").fill("20");
+      await page.getByLabel("Custom height in pixels").fill("10");
+      await page.getByRole("button", { name: "Apply Custom Size" }).click();
+      await page.getByRole("button", { name: /Export \/ Save/i }).click();
+
+      const downloadPromise = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download" }).click();
+      const download = await downloadPromise;
+      const path = await download.path();
+      if (!path) throw new Error("Download did not produce a file");
+
+      const png = await readFile(path);
+      expect(png.subarray(12, 16).toString("ascii")).toBe("IHDR");
+      expect(png.readUInt32BE(16)).toBe(160);
+      expect(png.readUInt32BE(20)).toBe(80);
     });
   });
 

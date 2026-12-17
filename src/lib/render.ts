@@ -8,20 +8,22 @@
 export function paintPixels(
   ctx: CanvasRenderingContext2D,
   pixels: string[][],
-  scale: number,
+  scaleX: number,
+  scaleY: number,
   background?: string,
 ) {
-  const size = pixels.length;
+  const height = pixels.length;
+  const width = pixels[0]?.length ?? 0;
   if (background && background !== "transparent") {
     ctx.fillStyle = background;
-    ctx.fillRect(0, 0, size * scale, size * scale);
+    ctx.fillRect(0, 0, width * scaleX, height * scaleY);
   }
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
       const color = pixels[y][x];
       if (color === "transparent") continue;
       ctx.fillStyle = color;
-      ctx.fillRect(x * scale, y * scale, scale, scale);
+      ctx.fillRect(x * scaleX, y * scaleY, scaleX, scaleY);
     }
   }
 }

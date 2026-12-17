@@ -1,10 +1,18 @@
 import { rgbToHex } from "./color";
+import {
+  invalidatePixelCell,
+  invalidatePixelLayer,
+  invalidatePixelRegion,
+} from "./pixelLayer";
 
-export type Tool = "pen" | "eraser" | "fill" | "eyedropper";
+export type Tool = "pen" | "eraser" | "fill" | "eyedropper" | "pan";
+
+export const MIN_CANVAS_DIMENSION = 1;
+export const MAX_CANVAS_DIMENSION = 1024;
 
 export interface EditorState {
-  gridSize: number;
-  pixels: string[][];
+  gridWidth: number;
+  gridHeight: number;
   currentColor: string;
   currentAlpha: number;
   tool: Tool;
@@ -12,17 +20,18 @@ export interface EditorState {
   showGrid: boolean;
 }
 
-function createPixelGrid(size: number): string[][] {
-  return Array.from({ length: size }, () =>
-    Array.from({ length: size }, () => "transparent"),
+function createPixelGrid(width: number, height: number): string[][] {
+  return Array.from({ length: height }, () =>
+    Array.from({ length: width }, () => "transparent"),
   );
 }
 
 function createEditorState(): EditorState {
-  const gridSize = 16;
+  const gridWidth = 16;
+  const gridHeight = 16;
   return {
-    gridSize,
-    pixels: createPixelGrid(gridSize),
+    gridWidth,
+    gridHeight,
     currentColor: "#ff3e3e",
     currentAlpha: 1,
     tool: "pen",
@@ -32,6 +41,12 @@ function createEditorState(): EditorState {
 }
 
 export let editorState = $state<EditorState>(createEditorState());
+
+/**
+ * Logical pixels live outside Svelte's deep reactivity. renderTick signals
+ * updates explicitly; proxying a million cells made large-canvas strokes slow.
+ */
+export let pixelGrid = createPixelGrid(16, 16);
 export let renderTick = $state({ value: 0 });
 
 function bumpRender() {
@@ -39,38 +54,61 @@ function bumpRender() {
 }
 
 interface Snapshot {
-  gridSize: number;
+  gridWidth: number;
+  gridHeight: number;
   pixels: string[][];
 }
 
 const undoStack = $state<Snapshot[]>([]);
 const redoStack = $state<Snapshot[]>([]);
 const MAX_UNDO = 50;
+const MAX_HISTORY_PIXELS = 4_000_000;
 
 function clonePixels(pixels: string[][]): string[][] {
   return pixels.map((row) => [...row]);
 }
 
+function snapshotPixelCount(snapshot: Snapshot): number {
+  return snapshot.gridWidth * snapshot.gridHeight;
+}
+
+function trimHistoryStack(stack: Snapshot[]) {
+  while (stack.length > MAX_UNDO) stack.shift();
+
+  let pixelCount = stack.reduce(
+    (total, snapshot) => total + snapshotPixelCount(snapshot),
+    0,
+  );
+  while (stack.length > 1 && pixelCount > MAX_HISTORY_PIXELS) {
+    pixelCount -= snapshotPixelCount(stack.shift()!);
+  }
+}
+
 function takeSnapshot(): Snapshot {
   return {
-    gridSize: editorState.gridSize,
-    pixels: clonePixels(editorState.pixels),
+    gridWidth: editorState.gridWidth,
+    gridHeight: editorState.gridHeight,
+    pixels: clonePixels(pixelGrid),
   };
 }
 
 function applySnapshot(snap: Snapshot) {
-  editorState.gridSize = snap.gridSize;
-  editorState.pixels = clonePixels(snap.pixels);
+  editorState.gridWidth = snap.gridWidth;
+  editorState.gridHeight = snap.gridHeight;
+  pixelGrid = clonePixels(snap.pixels);
+  invalidatePixelLayer();
   bumpRender();
 }
 
 /**
  * Captures current canvas state and pushes it to the undo stack.
  * Clears the redo stack since a new action invalidates forward history.
+ * History is bounded by total pixel count because full-resolution snapshots
+ * of large canvases consume memory even when most cells share one string value.
  */
 export function pushUndo() {
   undoStack.push(takeSnapshot());
-  if (undoStack.length > MAX_UNDO) undoStack.shift();
+  trimHistoryStack(undoStack);
   redoStack.length = 0;
 }
 
@@ -81,6 +119,7 @@ export function pushUndo() {
 export function undo() {
   if (undoStack.length === 0) return;
   redoStack.push(takeSnapshot());
+  trimHistoryStack(redoStack);
   applySnapshot(undoStack.pop()!);
 }
 
@@ -91,6 +130,7 @@ export function undo() {
 export function redo() {
   if (redoStack.length === 0) return;
   undoStack.push(takeSnapshot());
+  trimHistoryStack(undoStack);
   applySnapshot(redoStack.pop()!);
 }
 
@@ -102,65 +142,74 @@ export function canRedo(): boolean {
   return redoStack.length > 0;
 }
 
+function isValidCanvasDimension(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    value >= MIN_CANVAS_DIMENSION &&
+    value <= MAX_CANVAS_DIMENSION
+  );
+}
+
 /**
- * Changes the canvas grid size while preserving existing pixel data.
+ * Changes the canvas dimensions while preserving existing pixel data.
  * Copies pixels from the old grid to the new grid (top-left aligned).
  * Creates an undo snapshot before resizing.
  *
- * @param size - New grid size in pixels (must be positive)
+ * @param width - New canvas width in pixels
+ * @param height - New canvas height in pixels
  */
-export function setGridSize(size: number) {
-  if (size === editorState.gridSize) return;
+export function setCanvasSize(width: number, height: number) {
+  if (!isValidCanvasDimension(width) || !isValidCanvasDimension(height)) return;
+  if (width === editorState.gridWidth && height === editorState.gridHeight)
+    return;
+
   pushUndo();
-  const old = editorState.pixels;
-  const newPixels = createPixelGrid(size);
-  const copySize = Math.min(size, old.length);
-  for (let y = 0; y < copySize; y++) {
-    for (let x = 0; x < copySize; x++) {
+  const old = pixelGrid;
+  const newPixels = createPixelGrid(width, height);
+  const copyWidth = Math.min(width, editorState.gridWidth);
+  const copyHeight = Math.min(height, editorState.gridHeight);
+  for (let y = 0; y < copyHeight; y++) {
+    for (let x = 0; x < copyWidth; x++) {
       newPixels[y][x] = old[y][x];
     }
   }
-  editorState.gridSize = size;
-  editorState.pixels = newPixels;
+  editorState.gridWidth = width;
+  editorState.gridHeight = height;
+  pixelGrid = newPixels;
+  invalidatePixelLayer();
   bumpRender();
 }
 
 export function clearCanvas() {
-  editorState.pixels = createPixelGrid(editorState.gridSize);
+  pixelGrid = createPixelGrid(editorState.gridWidth, editorState.gridHeight);
+  invalidatePixelLayer();
   bumpRender();
 }
 
+function isInBounds(x: number, y: number): boolean {
+  return (
+    x >= 0 && x < editorState.gridWidth && y >= 0 && y < editorState.gridHeight
+  );
+}
+
 export function setPixel(x: number, y: number, color: string) {
-  if (
-    x >= 0 &&
-    x < editorState.gridSize &&
-    y >= 0 &&
-    y < editorState.gridSize
-  ) {
-    editorState.pixels[y][x] = color;
+  if (isInBounds(x, y)) {
+    pixelGrid[y][x] = color;
+    invalidatePixelCell(x, y);
     bumpRender();
   }
 }
 
 export function setPixelSilent(x: number, y: number, color: string) {
-  if (
-    x >= 0 &&
-    x < editorState.gridSize &&
-    y >= 0 &&
-    y < editorState.gridSize
-  ) {
-    editorState.pixels[y][x] = color;
+  if (isInBounds(x, y)) {
+    pixelGrid[y][x] = color;
+    invalidatePixelCell(x, y);
   }
 }
 
 export function getPixel(x: number, y: number): string {
-  if (
-    x >= 0 &&
-    x < editorState.gridSize &&
-    y >= 0 &&
-    y < editorState.gridSize
-  ) {
-    return editorState.pixels[y][x];
+  if (isInBounds(x, y)) {
+    return pixelGrid[y][x];
   }
   return "transparent";
 }
@@ -175,25 +224,66 @@ export function getPixel(x: number, y: number): string {
  * @param fillColor - Color to apply to the filled region
  */
 export function floodFill(startX: number, startY: number, fillColor: string) {
-  const size = editorState.gridSize;
-  const targetColor = editorState.pixels[startY][startX];
+  if (!isInBounds(startX, startY)) return;
+
+  const width = editorState.gridWidth;
+  const height = editorState.gridHeight;
+  const targetColor = pixelGrid[startY][startX];
   if (targetColor === fillColor) return;
 
-  const stack: [number, number][] = [[startX, startY]];
-  const visited = new Set<string>();
+  const stack: number[] = [startY * width + startX];
+  let minX = startX;
+  let maxX = startX;
+  let minY = startY;
+  let maxY = startY;
 
   while (stack.length > 0) {
-    const [x, y] = stack.pop()!;
-    const key = `${x},${y}`;
-    if (visited.has(key)) continue;
-    if (x < 0 || x >= size || y < 0 || y >= size) continue;
-    if (editorState.pixels[y][x] !== targetColor) continue;
+    const index = stack.pop()!;
+    const y = Math.floor(index / width);
+    const row = pixelGrid[y];
+    let x = index % width;
 
-    visited.add(key);
-    editorState.pixels[y][x] = fillColor;
+    while (x > 0 && row[x - 1] === targetColor) x--;
+    const spanStart = x;
+    let seedAbove = -1;
+    let seedBelow = -1;
 
-    stack.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]);
+    while (x < width && row[x] === targetColor) {
+      if (y > 0) {
+        if (pixelGrid[y - 1][x] === targetColor) {
+          if (seedAbove === -1) seedAbove = x;
+        } else if (seedAbove !== -1) {
+          stack.push((y - 1) * width + seedAbove);
+          seedAbove = -1;
+        }
+      }
+      if (y + 1 < height) {
+        if (pixelGrid[y + 1][x] === targetColor) {
+          if (seedBelow === -1) seedBelow = x;
+        } else if (seedBelow !== -1) {
+          stack.push((y + 1) * width + seedBelow);
+          seedBelow = -1;
+        }
+      }
+      x++;
+    }
+
+    const spanEnd = x - 1;
+    if (spanEnd < spanStart) continue;
+
+    // Scanline fills write each horizontal span in one native array operation,
+    // avoiding a million individually typed cell assignments on empty canvases.
+    row.fill(fillColor, spanStart, spanEnd + 1);
+    if (seedAbove !== -1) stack.push((y - 1) * width + seedAbove);
+    if (seedBelow !== -1) stack.push((y + 1) * width + seedBelow);
+
+    minX = Math.min(minX, spanStart);
+    maxX = Math.max(maxX, spanEnd);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
   }
+
+  invalidatePixelRegion(minX, minY, maxX, maxY);
   bumpRender();
 }
 
@@ -203,15 +293,17 @@ export function floodFill(startX: number, startY: number, fillColor: string) {
  * Fully transparent pixels (alpha=0) become "transparent".
  *
  * @param imageData - Canvas ImageData containing RGBA pixel values
- * @param targetSize - Grid size to import (should match imageData dimensions)
+ * @param targetWidth - Canvas width to import (should match imageData width)
+ * @param targetHeight - Canvas height to import (defaults to targetWidth)
  */
 export function loadPixelsFromImageData(
   imageData: ImageData,
-  targetSize: number,
+  targetWidth: number,
+  targetHeight = targetWidth,
 ) {
-  const newPixels = createPixelGrid(targetSize);
-  for (let y = 0; y < targetSize; y++) {
-    for (let x = 0; x < targetSize; x++) {
+  const newPixels = createPixelGrid(targetWidth, targetHeight);
+  for (let y = 0; y < targetHeight; y++) {
+    for (let x = 0; x < targetWidth; x++) {
       const i = (y * imageData.width + x) * 4;
       const r = imageData.data[i];
       const g = imageData.data[i + 1];
@@ -227,8 +319,10 @@ export function loadPixelsFromImageData(
       }
     }
   }
-  editorState.gridSize = targetSize;
-  editorState.pixels = newPixels;
+  editorState.gridWidth = targetWidth;
+  editorState.gridHeight = targetHeight;
+  pixelGrid = newPixels;
+  invalidatePixelLayer();
   bumpRender();
 }
 

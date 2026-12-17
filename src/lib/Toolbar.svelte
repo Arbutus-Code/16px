@@ -2,12 +2,14 @@
   import {
     editorState,
     clearCanvas,
-    setGridSize,
+    setCanvasSize,
     undo,
     redo,
     pushUndo,
     canUndo,
     canRedo,
+    MIN_CANVAS_DIMENSION,
+    MAX_CANVAS_DIMENSION,
   } from "./stores.svelte";
   import type { Tool } from "./stores.svelte";
 
@@ -38,9 +40,44 @@
       label: "Pick",
       icon: "M2 22l1-1h3l9-9 M3 21v-3l9-9 M14.5 5.5l4 4 M18 2l4 4-4.5 4.5-4-4L18 2z",
     },
+    {
+      id: "pan",
+      label: "Pan",
+      icon: "M5 9l-3 3 3 3 M9 5l3-3 3 3 M15 19l-3 3-3-3 M19 9l3 3-3 3 M2 12h20 M12 2v20",
+    },
   ];
 
-  const sizes = [16, 32, 64, 128];
+  const sizes = [16, 32, 64, 128, 256, 512, 1024];
+
+  let customWidth = $state(String(editorState.gridWidth));
+  let customHeight = $state(String(editorState.gridHeight));
+  let customSizeError = $state("");
+
+  $effect(() => {
+    customWidth = String(editorState.gridWidth);
+    customHeight = String(editorState.gridHeight);
+  });
+
+  function handleCustomSizeSubmit(e: SubmitEvent) {
+    e.preventDefault();
+    const width = Number(customWidth);
+    const height = Number(customHeight);
+    const isValid =
+      Number.isInteger(width) &&
+      Number.isInteger(height) &&
+      width >= MIN_CANVAS_DIMENSION &&
+      width <= MAX_CANVAS_DIMENSION &&
+      height >= MIN_CANVAS_DIMENSION &&
+      height <= MAX_CANVAS_DIMENSION;
+
+    if (!isValid) {
+      customSizeError = `Use whole numbers from ${MIN_CANVAS_DIMENSION} to ${MAX_CANVAS_DIMENSION}.`;
+      return;
+    }
+
+    customSizeError = "";
+    setCanvasSize(width, height);
+  }
 
   function handleClear() {
     if (confirm("Clear the entire canvas?")) {
@@ -59,7 +96,7 @@
       Tools
     </span>
     <div
-      class="grid grid-cols-5 lg:grid-cols-4 gap-2"
+      class="grid grid-cols-3 gap-2"
       role="toolbar"
       aria-labelledby="tools-label"
     >
@@ -119,18 +156,72 @@
     >
       {#each sizes as size}
         <button
-          class="px-3 py-2 text-xs border font-mono rounded {editorState.gridSize ===
-          size
+          class="px-3 py-2 text-xs border font-mono rounded {editorState.gridWidth ===
+            size && editorState.gridHeight === size
             ? 'border-accent-secondary bg-accent-secondary/20 text-accent-secondary'
             : 'border-border text-text-dim hover:border-border-bright'}"
-          onclick={() => setGridSize(size)}
-          aria-pressed={editorState.gridSize === size}
+          onclick={() => setCanvasSize(size, size)}
+          aria-pressed={editorState.gridWidth === size &&
+            editorState.gridHeight === size}
           aria-label="{size} by {size} pixels"
         >
           {size}
         </button>
       {/each}
     </div>
+
+    <form
+      class="mt-3 flex flex-col gap-2"
+      onsubmit={handleCustomSizeSubmit}
+      novalidate
+    >
+      <div class="grid grid-cols-[1fr_auto_1fr] items-end gap-2">
+        <label
+          class="flex flex-col gap-1 text-[10px] text-text-dim uppercase tracking-wider"
+        >
+          Width
+          <input
+            type="number"
+            min={MIN_CANVAS_DIMENSION}
+            max={MAX_CANVAS_DIMENSION}
+            step="1"
+            inputmode="numeric"
+            bind:value={customWidth}
+            class="w-full px-2 py-1.5 bg-bg-input border border-border text-text text-sm font-mono rounded"
+            aria-label="Custom width in pixels"
+            aria-invalid={customSizeError !== ""}
+          />
+        </label>
+        <span class="pb-2 text-xs text-text-dim font-mono">×</span>
+        <label
+          class="flex flex-col gap-1 text-[10px] text-text-dim uppercase tracking-wider"
+        >
+          Height
+          <input
+            type="number"
+            min={MIN_CANVAS_DIMENSION}
+            max={MAX_CANVAS_DIMENSION}
+            step="1"
+            inputmode="numeric"
+            bind:value={customHeight}
+            class="w-full px-2 py-1.5 bg-bg-input border border-border text-text text-sm font-mono rounded"
+            aria-label="Custom height in pixels"
+            aria-invalid={customSizeError !== ""}
+          />
+        </label>
+      </div>
+
+      <button
+        type="submit"
+        class="w-full px-3 py-2 text-xs uppercase tracking-wider border border-accent-secondary/50 text-accent-secondary hover:bg-accent-secondary/10 rounded"
+      >
+        Apply Custom Size
+      </button>
+
+      {#if customSizeError}
+        <p class="text-xs text-accent" role="alert">{customSizeError}</p>
+      {/if}
+    </form>
   </div>
 
   <div>

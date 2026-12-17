@@ -1,6 +1,5 @@
 <script lang="ts">
   import PixelCanvas from "./PixelCanvas.svelte";
-  import CanvasPreviewStrip from "./CanvasPreviewStrip.svelte";
   import ColorPicker from "./ColorPicker.svelte";
   import BackgroundControls from "./BackgroundControls.svelte";
   import Toolbar from "./Toolbar.svelte";
@@ -43,7 +42,7 @@
     </div>
     <div class="flex items-center gap-4 text-xs text-text-dim font-mono">
       <span aria-live="polite">
-        {editorState.gridSize}x{editorState.gridSize}
+        {editorState.gridWidth}x{editorState.gridHeight}
       </span>
       <span
         class="w-3 h-3 border border-border"
@@ -75,11 +74,10 @@
       class="flex-1 flex flex-col items-center p-4 sm:p-8 lg:p-10 order-1 lg:order-2 bg-bg min-w-0 lg:overflow-y-auto lg:h-full"
       style="min-height: 540px;"
     >
-      <div class="w-full max-w-[960px] flex flex-col items-center gap-6">
-        <div class="flex-1 flex items-center justify-center w-full">
-          <PixelCanvas />
-        </div>
-        <CanvasPreviewStrip />
+      <div
+        class="w-full max-w-[960px] flex-1 flex items-center justify-center min-h-0"
+      >
+        <PixelCanvas />
       </div>
     </section>
 

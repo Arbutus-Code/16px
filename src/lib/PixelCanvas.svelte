@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import {
     editorState,
+    pixelGrid,
     renderTick,
     setPixel,
     setPixelSilent,
@@ -11,31 +13,139 @@
     redo,
   } from "./stores.svelte";
   import { hexToRgba, pixelToHexAlpha } from "./color";
-  import { paintPixels } from "./render";
+  import { getCheckerLayer, getPixelLayer } from "./pixelLayer";
 
   interface Cell {
     x: number;
     y: number;
   }
 
+  const MIN_ZOOM = 0.05;
+  const MAX_ZOOM = 64;
+  const FIT_PADDING = 32;
+
+  let viewportEl: HTMLDivElement;
   let canvasEl: HTMLCanvasElement;
   let isDrawing = false;
+  let isPanning = $state(false);
+  let spacePanning = $state(false);
   let lastCell: Cell | null = null;
+  let panStartX = 0;
+  let panStartY = 0;
+  let panStartOffsetX = 0;
+  let panStartOffsetY = 0;
 
-  const CANVAS_RENDER_SIZE = 512;
+  let zoom = $state(1);
+  let offsetX = $state(0);
+  let offsetY = $state(0);
+  let viewportWidth = $state(1);
+  let viewportHeight = $state(1);
+  let fittedGridWidth = 0;
+  let fittedGridHeight = 0;
+
+  const zoomPercent = $derived(Math.round(zoom * 100));
+  const cursorClass = $derived(
+    isPanning
+      ? "cursor-grabbing"
+      : editorState.tool === "pan" || spacePanning
+        ? "cursor-grab"
+        : "cursor-crosshair",
+  );
+
+  function clampZoom(value: number): number {
+    const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
+    // Integer zoom steps keep logical pixels square and crisp once editing at
+    // or above actual size. Fractional zoom is still available when fitting
+    // large canvases into the viewport.
+    return clamped >= 1 ? Math.round(clamped) : clamped;
+  }
+
+  function getAlignedOffsets() {
+    return {
+      x: zoom >= 1 ? Math.round(offsetX) : offsetX,
+      y: zoom >= 1 ? Math.round(offsetY) : offsetY,
+    };
+  }
+
+  function getCheckerCellSize(): number {
+    let size = 1;
+    const longestEdge = Math.max(editorState.gridWidth, editorState.gridHeight);
+    while (size * zoom < 8 && size * 2 <= longestEdge) {
+      size *= 2;
+    }
+    return size;
+  }
+
+  function fitCanvas() {
+    const availableWidth = Math.max(1, viewportWidth - FIT_PADDING * 2);
+    const availableHeight = Math.max(1, viewportHeight - FIT_PADDING * 2);
+    const fitZoom = Math.min(
+      availableWidth / editorState.gridWidth,
+      availableHeight / editorState.gridHeight,
+    );
+    // Fit uses floor rather than nearest integer so a large logical pixel never
+    // falls outside the viewport after zoom is quantized for crisp rendering.
+    const nextZoom = clampZoom(fitZoom >= 1 ? Math.floor(fitZoom) : fitZoom);
+    zoom = nextZoom;
+    offsetX = (viewportWidth - editorState.gridWidth * nextZoom) / 2;
+    offsetY = (viewportHeight - editorState.gridHeight * nextZoom) / 2;
+  }
+
+  function applyZoom(
+    nextZoom: number,
+    anchorX = viewportWidth / 2,
+    anchorY = viewportHeight / 2,
+  ) {
+    const clampedZoom = clampZoom(nextZoom);
+    if (clampedZoom === zoom) return;
+
+    const logicalX = (anchorX - offsetX) / zoom;
+    const logicalY = (anchorY - offsetY) / zoom;
+    zoom = clampedZoom;
+    offsetX = anchorX - logicalX * clampedZoom;
+    offsetY = anchorY - logicalY * clampedZoom;
+  }
+
+  function onWheel(e: WheelEvent) {
+    e.preventDefault();
+    const rect = canvasEl.getBoundingClientRect();
+    const delta =
+      e.deltaMode === WheelEvent.DOM_DELTA_LINE ? e.deltaY * 16 : e.deltaY;
+    applyZoom(
+      zoom * Math.exp(-delta * 0.0018),
+      e.clientX - rect.left,
+      e.clientY - rect.top,
+    );
+  }
+
+  function syncViewportSize() {
+    if (!viewportEl) return;
+    viewportWidth = Math.max(1, viewportEl.clientWidth);
+    viewportHeight = Math.max(1, viewportEl.clientHeight);
+  }
+
+  onMount(() => {
+    syncViewportSize();
+    const resizeObserver = new ResizeObserver(syncViewportSize);
+    resizeObserver.observe(viewportEl);
+    canvasEl.addEventListener("wheel", onWheel, { passive: false });
+
+    return () => {
+      resizeObserver.disconnect();
+      canvasEl.removeEventListener("wheel", onWheel);
+    };
+  });
 
   function getCellFromEvent(e: PointerEvent): Cell | null {
     const rect = canvasEl.getBoundingClientRect();
-    const px = ((e.clientX - rect.left) / rect.width) * canvasEl.width;
-    const py = ((e.clientY - rect.top) / rect.height) * canvasEl.height;
-    const cellSize = canvasEl.width / editorState.gridSize;
-    const x = Math.floor(px / cellSize);
-    const y = Math.floor(py / cellSize);
+    const aligned = getAlignedOffsets();
+    const x = Math.floor((e.clientX - rect.left - aligned.x) / zoom);
+    const y = Math.floor((e.clientY - rect.top - aligned.y) / zoom);
     if (
       x >= 0 &&
-      x < editorState.gridSize &&
+      x < editorState.gridWidth &&
       y >= 0 &&
-      y < editorState.gridSize
+      y < editorState.gridHeight
     ) {
       return { x, y };
     }
@@ -90,6 +200,16 @@
 
   function onPointerDown(e: PointerEvent) {
     e.preventDefault();
+
+    if (e.button === 1 || editorState.tool === "pan" || spacePanning) {
+      isPanning = true;
+      panStartX = e.clientX;
+      panStartY = e.clientY;
+      panStartOffsetX = offsetX;
+      panStartOffsetY = offsetY;
+      return;
+    }
+
     const cell = getCellFromEvent(e);
     if (!cell) return;
     pushUndo();
@@ -99,6 +219,12 @@
   }
 
   function onPointerMove(e: PointerEvent) {
+    if (isPanning) {
+      offsetX = panStartOffsetX + (e.clientX - panStartX);
+      offsetY = panStartOffsetY + (e.clientY - panStartY);
+      return;
+    }
+
     if (!isDrawing) return;
     const cell = getCellFromEvent(e);
     if (!cell || (lastCell && cell.x === lastCell.x && cell.y === lastCell.y))
@@ -114,16 +240,24 @@
 
   function onPointerUp() {
     isDrawing = false;
+    isPanning = false;
     lastCell = null;
+  }
+
+  function isTextInput(target: HTMLElement): boolean {
+    return (
+      target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.isContentEditable
+    );
   }
 
   function onKeyDown(e: KeyboardEvent) {
     const target = e.target as HTMLElement;
-    const isInput =
-      target.tagName === "INPUT" ||
-      target.tagName === "TEXTAREA" ||
-      target.isContentEditable;
+    const isInput = isTextInput(target);
+    const isNativeControl = ["BUTTON", "SELECT", "A"].includes(target.tagName);
     const isMeta = e.metaKey || e.ctrlKey;
+    if (isInput) return;
 
     if (isMeta && e.key === "z" && !e.shiftKey) {
       e.preventDefault();
@@ -134,8 +268,13 @@
     } else if (isMeta && e.key === "y") {
       e.preventDefault();
       redo();
-    } else if (!isInput && !isMeta) {
-      if (e.key === "b" || e.key === "p") {
+    } else if (!isMeta) {
+      if (e.key === " ") {
+        if (!isNativeControl) {
+          e.preventDefault();
+          spacePanning = true;
+        }
+      } else if (e.key === "b" || e.key === "p") {
         editorState.tool = "pen";
       } else if (e.key === "e") {
         editorState.tool = "eraser";
@@ -143,23 +282,21 @@
         editorState.tool = "fill";
       } else if (e.key === "i") {
         editorState.tool = "eyedropper";
+      } else if (e.key === "h") {
+        editorState.tool = "pan";
       }
     }
   }
 
-  function drawCheckerboard(
-    ctx: CanvasRenderingContext2D,
-    size: number,
-    cellSize: number,
-  ) {
-    const checkSize = Math.max(2, cellSize / 4);
-    for (let y = 0; y < size * cellSize; y += checkSize) {
-      for (let x = 0; x < size * cellSize; x += checkSize) {
-        const isLight = (x / checkSize + y / checkSize) % 2 === 0;
-        ctx.fillStyle = isLight ? "#2a2a3e" : "#1a1a2e";
-        ctx.fillRect(x, y, checkSize, checkSize);
-      }
-    }
+  function onKeyUp(e: KeyboardEvent) {
+    if (e.key === " ") spacePanning = false;
+  }
+
+  function onWindowBlur() {
+    isDrawing = false;
+    isPanning = false;
+    spacePanning = false;
+    lastCell = null;
   }
 
   function render() {
@@ -167,37 +304,144 @@
     const ctx = canvasEl.getContext("2d");
     if (!ctx) return;
 
-    const size = editorState.gridSize;
-    canvasEl.width = CANVAS_RENDER_SIZE;
-    canvasEl.height = CANVAS_RENDER_SIZE;
-    const cellSize = CANVAS_RENDER_SIZE / size;
+    const ratio = window.devicePixelRatio || 1;
+    const backingWidth = Math.max(1, Math.round(viewportWidth * ratio));
+    const backingHeight = Math.max(1, Math.round(viewportHeight * ratio));
+    if (canvasEl.width !== backingWidth) canvasEl.width = backingWidth;
+    if (canvasEl.height !== backingHeight) canvasEl.height = backingHeight;
 
-    ctx.clearRect(0, 0, CANVAS_RENDER_SIZE, CANVAS_RENDER_SIZE);
-    drawCheckerboard(ctx, size, cellSize);
-    paintPixels(ctx, editorState.pixels, cellSize, editorState.bgColor);
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, viewportWidth, viewportHeight);
+    ctx.imageSmoothingEnabled = false;
 
-    if (editorState.showGrid && cellSize >= 4) {
-      ctx.strokeStyle = "rgba(255,255,255,0.08)";
+    const gridWidth = editorState.gridWidth;
+    const gridHeight = editorState.gridHeight;
+    const aligned = getAlignedOffsets();
+    const viewOffsetX = aligned.x;
+    const viewOffsetY = aligned.y;
+    const checker = getCheckerLayer(
+      gridWidth,
+      gridHeight,
+      getCheckerCellSize(),
+    );
+    const pixels = getPixelLayer(pixelGrid, gridWidth, gridHeight);
+
+    const startX = Math.min(
+      gridWidth,
+      Math.max(0, Math.floor(-viewOffsetX / zoom)),
+    );
+    const startY = Math.min(
+      gridHeight,
+      Math.max(0, Math.floor(-viewOffsetY / zoom)),
+    );
+    const endX = Math.max(
+      0,
+      Math.min(gridWidth, Math.ceil((viewportWidth - viewOffsetX) / zoom)),
+    );
+    const endY = Math.max(
+      0,
+      Math.min(gridHeight, Math.ceil((viewportHeight - viewOffsetY) / zoom)),
+    );
+
+    if (endX > startX && endY > startY) {
+      const sourceWidth = endX - startX;
+      const sourceHeight = endY - startY;
+      const destX = viewOffsetX + startX * zoom;
+      const destY = viewOffsetY + startY * zoom;
+      const destWidth = sourceWidth * zoom;
+      const destHeight = sourceHeight * zoom;
+
+      if (checker) {
+        ctx.drawImage(
+          checker,
+          startX,
+          startY,
+          sourceWidth,
+          sourceHeight,
+          destX,
+          destY,
+          destWidth,
+          destHeight,
+        );
+      }
+
+      if (editorState.bgColor !== "transparent") {
+        ctx.fillStyle = editorState.bgColor;
+        ctx.fillRect(
+          viewOffsetX,
+          viewOffsetY,
+          gridWidth * zoom,
+          gridHeight * zoom,
+        );
+      }
+
+      if (pixels) {
+        ctx.drawImage(
+          pixels,
+          startX,
+          startY,
+          sourceWidth,
+          sourceHeight,
+          destX,
+          destY,
+          destWidth,
+          destHeight,
+        );
+      }
+    }
+
+    ctx.strokeStyle = "rgba(255,255,255,0.18)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(
+      viewOffsetX,
+      viewOffsetY,
+      gridWidth * zoom,
+      gridHeight * zoom,
+    );
+
+    if (editorState.showGrid && zoom >= 4) {
+      ctx.strokeStyle = "rgba(255,255,255,0.22)";
       ctx.lineWidth = 1;
-      for (let i = 0; i <= size; i++) {
-        const pos = Math.round(i * cellSize) + 0.5;
+      for (let x = startX; x <= endX; x++) {
+        const pos = Math.round(viewOffsetX + x * zoom) + 0.5;
         ctx.beginPath();
-        ctx.moveTo(pos, 0);
-        ctx.lineTo(pos, CANVAS_RENDER_SIZE);
+        ctx.moveTo(pos, viewOffsetY);
+        ctx.lineTo(pos, viewOffsetY + gridHeight * zoom);
         ctx.stroke();
+      }
+      for (let y = startY; y <= endY; y++) {
+        const pos = Math.round(viewOffsetY + y * zoom) + 0.5;
         ctx.beginPath();
-        ctx.moveTo(0, pos);
-        ctx.lineTo(CANVAS_RENDER_SIZE, pos);
+        ctx.moveTo(viewOffsetX, pos);
+        ctx.lineTo(viewOffsetX + gridWidth * zoom, pos);
         ctx.stroke();
       }
     }
   }
 
   $effect(() => {
+    if (viewportWidth <= 1 || viewportHeight <= 1) return;
+    if (
+      editorState.gridWidth !== fittedGridWidth ||
+      editorState.gridHeight !== fittedGridHeight
+    ) {
+      fittedGridWidth = editorState.gridWidth;
+      fittedGridHeight = editorState.gridHeight;
+      fitCanvas();
+    }
+  });
+
+  $effect(() => {
     renderTick.value;
-    editorState.gridSize;
+    editorState.gridWidth;
+    editorState.gridHeight;
     editorState.bgColor;
     editorState.showGrid;
+    zoom;
+    offsetX;
+    offsetY;
+    viewportWidth;
+    viewportHeight;
     render();
   });
 </script>
@@ -207,12 +451,72 @@
   onpointerup={onPointerUp}
   onpointercancel={onPointerUp}
   onkeydown={onKeyDown}
+  onkeyup={onKeyUp}
+  onblur={onWindowBlur}
 />
 
-<canvas
-  bind:this={canvasEl}
-  class="border border-border cursor-crosshair select-none w-full max-w-[512px] h-auto aspect-square touch-none image-render-pixelated"
-  onpointerdown={onPointerDown}
-  tabindex="0"
-  aria-label="Pixel art canvas - {editorState.gridSize}x{editorState.gridSize} grid"
-></canvas>
+<div class="w-full flex flex-col items-center gap-3">
+  <div
+    bind:this={viewportEl}
+    class="relative w-full overflow-hidden border border-border bg-bg-input rounded"
+    style="height: min(64vh, 680px);"
+  >
+    <canvas
+      bind:this={canvasEl}
+      class="block w-full h-full select-none touch-none image-render-pixelated {cursorClass}"
+      onpointerdown={onPointerDown}
+      tabindex="0"
+      aria-label="Pixel art canvas - {editorState.gridWidth}x{editorState.gridHeight} grid"
+    ></canvas>
+
+    <div
+      class="absolute top-2 right-2 flex items-center gap-1 border border-border bg-bg/90 px-1.5 py-1 rounded"
+      aria-label="Canvas zoom controls"
+    >
+      <button
+        type="button"
+        class="px-2 py-1 text-xs text-text-dim hover:text-text hover:border-border-bright border border-transparent rounded"
+        onclick={() => applyZoom(zoom > 1 ? zoom - 1 : zoom / 1.25)}
+        aria-label="Zoom out"
+        title="Zoom out"
+      >
+        −
+      </button>
+      <span
+        class="min-w-12 text-center text-xs text-text-dim font-mono"
+        aria-live="polite"
+      >
+        {zoomPercent}%
+      </span>
+      <button
+        type="button"
+        class="px-2 py-1 text-xs text-text-dim hover:text-text hover:border-border-bright border border-transparent rounded"
+        onclick={() => applyZoom(zoom >= 1 ? zoom + 1 : zoom * 1.25)}
+        aria-label="Zoom in"
+        title="Zoom in"
+      >
+        +
+      </button>
+      <button
+        type="button"
+        class="px-2 py-1 text-xs uppercase tracking-wider text-text-dim hover:text-text hover:border-border-bright border border-transparent rounded"
+        onclick={fitCanvas}
+        aria-label="Fit canvas to viewport"
+        title="Fit canvas to viewport"
+      >
+        Fit
+      </button>
+      {#each [1, 2, 4] as preset}
+        <button
+          type="button"
+          class="px-2 py-1 text-xs text-text-dim hover:text-text hover:border-border-bright border border-transparent rounded"
+          onclick={() => applyZoom(preset)}
+          aria-label="Show canvas at {preset}x zoom"
+          title="{preset}x zoom"
+        >
+          {preset}×
+        </button>
+      {/each}
+    </div>
+  </div>
+</div>

@@ -1,9 +1,11 @@
 <script lang="ts">
   import {
     editorState,
+    pixelGrid,
     loadPixelsFromImageData,
     pushUndo,
   } from "./stores.svelte";
+  import { getPixelLayer } from "./pixelLayer";
   import { paintPixels } from "./render";
 
   type ExportFormat = "png" | "svg" | "jpg" | "webp" | "gif";
@@ -30,6 +32,17 @@
     "webp",
     "gif",
   ]);
+  const MAX_EXPORT_EDGE = 4096;
+
+  const maxExportScale = $derived(
+    Math.max(
+      1,
+      Math.floor(
+        MAX_EXPORT_EDGE /
+          Math.max(editorState.gridWidth, editorState.gridHeight),
+      ),
+    ),
+  );
 
   async function onFileSelected(e: Event) {
     const input = e.target as HTMLInputElement;
@@ -41,14 +54,19 @@
 
     img.onload = () => {
       pushUndo();
-      const size = editorState.gridSize;
+      const width = editorState.gridWidth;
+      const height = editorState.gridHeight;
       const canvas = document.createElement("canvas");
-      canvas.width = size;
-      canvas.height = size;
+      canvas.width = width;
+      canvas.height = height;
       const ctx = canvas.getContext("2d")!;
       ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(img, 0, 0, size, size);
-      loadPixelsFromImageData(ctx.getImageData(0, 0, size, size), size);
+      ctx.drawImage(img, 0, 0, width, height);
+      loadPixelsFromImageData(
+        ctx.getImageData(0, 0, width, height),
+        width,
+        height,
+      );
       URL.revokeObjectURL(url);
     };
 
@@ -64,11 +82,12 @@
   }
 
   function generateSVG(): string {
-    const size = editorState.gridSize;
+    const width = editorState.gridWidth;
+    const height = editorState.gridHeight;
     let rects = "";
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const color = editorState.pixels[y][x];
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const color = pixelGrid[y][x];
         if (color !== "transparent") {
           rects += `  <rect x="${x}" y="${y}" width="1" height="1" fill="${color}" />\n`;
         }
@@ -76,8 +95,8 @@
     }
     const bgRect = exportTransparent
       ? ""
-      : `  <rect width="${size}" height="${size}" fill="${exportBgColor}" />\n`;
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges">\n${bgRect}${rects}</svg>`;
+      : `  <rect width="${width}" height="${height}" fill="${exportBgColor}" />\n`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" shape-rendering="crispEdges">\n${bgRect}${rects}</svg>`;
   }
 
   function download(blob: Blob, filename: string) {
@@ -90,7 +109,9 @@
   }
 
   function handleExport() {
-    const baseName = `16px-${editorState.gridSize}x${editorState.gridSize}-${Date.now()}`;
+    const width = editorState.gridWidth;
+    const height = editorState.gridHeight;
+    const baseName = `16px-${width}x${height}-${Date.now()}`;
 
     if (exportFormat === "svg") {
       download(
@@ -98,16 +119,37 @@
         `${baseName}.svg`,
       );
     } else {
-      const size = editorState.gridSize;
       const canvas = document.createElement("canvas");
-      canvas.width = size * exportScale;
-      canvas.height = size * exportScale;
-      paintPixels(
-        canvas.getContext("2d")!,
-        editorState.pixels,
-        exportScale,
-        exportTransparent ? undefined : exportBgColor,
-      );
+      canvas.width = width * exportScale;
+      canvas.height = height * exportScale;
+      const ctx = canvas.getContext("2d")!;
+      const layer = getPixelLayer(pixelGrid, width, height);
+      if (layer) {
+        if (!exportTransparent) {
+          ctx.fillStyle = exportBgColor;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(
+          layer,
+          0,
+          0,
+          width,
+          height,
+          0,
+          0,
+          canvas.width,
+          canvas.height,
+        );
+      } else {
+        paintPixels(
+          ctx,
+          pixelGrid,
+          exportScale,
+          exportScale,
+          exportTransparent ? undefined : exportBgColor,
+        );
+      }
       canvas.toBlob(
         (blob) => blob && download(blob, `${baseName}.${exportFormat}`),
         MIME_TYPES[exportFormat],
@@ -119,6 +161,9 @@
   }
 
   $effect(() => {
+    if (exportScale > maxExportScale) {
+      exportScale = maxExportScale;
+    }
     if (!TRANSPARENT_FORMATS.has(exportFormat)) {
       exportTransparent = false;
     }
@@ -181,12 +226,13 @@
       {#if exportFormat !== "svg"}
         <div>
           <span class="text-xs text-text-dim uppercase block mb-1">
-            Scale: {exportScale}x ({editorState.gridSize * exportScale}px)
+            Scale: {exportScale}x ({editorState.gridWidth *
+              exportScale}x{editorState.gridHeight * exportScale}px)
           </span>
           <input
             type="range"
             min="1"
-            max="32"
+            max={maxExportScale}
             value={exportScale}
             oninput={(e) =>
               (exportScale = parseInt((e.target as HTMLInputElement).value))}
